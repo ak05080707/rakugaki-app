@@ -1,9 +1,10 @@
 /**
- * TimeTree 読み取り（非公式）
+ * TimeTree 読み書き（非公式）
  *
  * TimeTree の公式APIは2023年に終了しているため、Web版（timetreeapp.com）が使っている
- * 内部APIでログインして予定を読む。読み取り専用。仕様変更で動かなくなる可能性がある。
- * 参考: https://github.com/eoleedi/TimeTree-Exporter
+ * 内部APIでログインして予定を読み書きする。仕様変更で動かなくなる可能性がある。
+ * 参考: https://github.com/eoleedi/TimeTree-Exporter（読み取り）
+ *       https://github.com/nmt3325/timetree-api（書き込み・CSRF トークン）
  *
  * 環境変数: TIMETREE_EMAIL / TIMETREE_PASSWORD（TimeTree にメールアドレスでログインする情報）
  */
@@ -17,6 +18,7 @@ const CACHE_MS = 5 * 60 * 1000;
 const TZ = 'Asia/Tokyo';
 
 let session = null;
+let csrf = null;   // 書き込み用（Web版の画面の <meta name="csrf-token"> から取る）
 const eventCache = new Map(); // calendarId -> { at, events }
 
 export function timetreeConfigured() {
@@ -47,6 +49,7 @@ async function login() {
   const m = cookies.join(';').match(/_session_id=([^;]+)/);
   if (!m) throw new Error('TimeTree: ログインはできましたがセッションが取得できませんでした');
   session = m[1];
+  csrf = null;
 }
 
 async function api(pathAndQuery, retry = true) {
@@ -80,6 +83,115 @@ async function fetchEvents(calendarId) {
   }
   eventCache.set(calendarId, { at: Date.now(), events });
   return events;
+}
+
+const sessionFrom = res => {
+  const cookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('set-cookie') || ''];
+  const m = cookies.join(';').match(/_session_id=([^;]+)/);
+  if (m) session = m[1];
+};
+
+async function csrfToken() {
+  if (csrf) return csrf;
+  if (!session) await login();
+  const res = await fetch(BASE.replace(/\/api\/v1$/, '') + '/calendars', {
+    headers: { 'X-Timetreea': HEADERS['X-Timetreea'], Cookie: `_session_id=${session}` }, redirect: 'manual'
+  });
+  sessionFrom(res);
+  const html = await res.text();
+  const m = html.match(/<meta[^>]+name="csrf-token"[^>]+content="([^"]+)"/) || html.match(/<meta[^>]+content="([^"]+)"[^>]+name="csrf-token"/);
+  if (!m) throw new Error(`TimeTree: 書き込み用のトークンが取れませんでした（HTTP ${res.status}）`);
+  csrf = m[1];
+  return csrf;
+}
+
+/** 書き込み（POST / PUT / DELETE）。期限切れ（401・403・422）ならログインし直して1回だけ再送 */
+async function write(method, pathname, body, retry = true) {
+  const token = await csrfToken();
+  const res = await fetch(BASE + pathname, {
+    method,
+    headers: { ...HEADERS, Cookie: `_session_id=${session}`, 'X-CSRF-Token': token },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  if ([401, 403, 422].includes(res.status) && retry) {
+    session = null; csrf = null;
+    await login();
+    return write(method, pathname, body, false);
+  }
+  if (res.status < 200 || res.status >= 300) throw new Error(`TimeTree: 書き込みに失敗しました（HTTP ${res.status} ${method} ${pathname}）`);
+  const text = await res.text();
+  return text ? JSON.parse(text) : {};
+}
+
+let userId = null;
+async function myUserId() {
+  if (userId) return userId;
+  const u = (await api('/user'))?.user;
+  if (!u?.id) throw new Error('TimeTree: ユーザー情報が取れませんでした');
+  return (userId = u.id);
+}
+
+/** カレンダー名（一部でOK）から1つ決める。省略なら一番上 */
+async function pickCalendar(name) {
+  const cals = await listCalendars();
+  const hit = name ? cals.filter(c => c.name.includes(name)) : cals.slice(0, 1);
+  if (!hit.length) throw new Error(`TimeTree: 「${name}」という名前のカレンダーがありません（${cals.map(c => c.name).join(' / ')}）`);
+  if (hit.length > 1) throw new Error(`TimeTree: 「${name}」に当てはまるカレンダーが複数あります（${hit.map(c => c.name).join(' / ')}）`);
+  return hit[0];
+}
+
+/** 入力（date・start・end・all_day）を TimeTree の形（ミリ秒・タイムゾーン）に直す */
+function toTimes({ date, start, end, end_date, all_day }) {
+  const D = /^\d{4}-\d{2}-\d{2}$/, T = /^\d{1,2}:\d{2}$/;
+  if (!D.test(date || '')) throw new Error('日付は YYYY-MM-DD で指定してください');
+  if (end_date && !D.test(end_date)) throw new Error('終了日は YYYY-MM-DD で指定してください');
+  const allDay = all_day ?? !start;
+  if (allDay) {
+    const s = Date.parse(date + 'T00:00:00Z'), e = Date.parse((end_date || date) + 'T00:00:00Z');
+    if (e < s) throw new Error('終了日が開始日より前です');
+    return { all_day: true, start_at: s, start_timezone: 'UTC', end_at: e, end_timezone: 'UTC' };   // 終日は最終日を含む
+  }
+  if (!T.test(start)) throw new Error('開始時刻は HH:MM で指定してください');
+  if (end && !T.test(end)) throw new Error('終了時刻は HH:MM で指定してください');
+  const jst = (d, hm) => Date.parse(`${d}T${hm.padStart(5, '0')}:00+09:00`);
+  const s = jst(date, start);
+  const e = end ? jst(end_date || date, end) : s + 3600000;   // 終わりがなければ1時間
+  if (e < s) throw new Error('終了が開始より前です');
+  return { all_day: false, start_at: s, start_timezone: TZ, end_at: e, end_timezone: TZ };
+}
+
+/** 予定を追加する */
+export async function addEvent(o) {
+  if (!o.title) throw new Error('予定の名前（title）がありません');
+  const cal = await pickCalendar(o.calendar);
+  const r = await write('POST', `/calendar/${cal.id}/event`, {
+    title: o.title, ...toTimes(o),
+    label_id: 1, note: o.note || '', location: o.location || '',
+    attendees: [await myUserId()], recurrences: [], alerts: [],
+    attachment: { virtual_user_attendees: [] }, category: 1
+  });
+  eventCache.delete(cal.id);
+  return { ok: true, calendar: cal.name, calendarId: cal.id, eventId: r?.event?.id ?? null, title: o.title };
+}
+
+/** 予定を変える（渡した項目だけ） */
+export async function updateEvent(o) {
+  if (!o.calendar_id || !o.event_id) throw new Error('calendar_id と event_id が必要です（timetree_events の結果から）');
+  const body = {};
+  for (const k of ['title', 'note', 'location']) if (o[k] != null) body[k] = o[k];
+  if (o.date) Object.assign(body, toTimes(o));
+  if (!Object.keys(body).length) throw new Error('変える項目がありません');
+  const r = await write('PUT', `/calendar/${o.calendar_id}/event/${o.event_id}`, body);
+  eventCache.delete(String(o.calendar_id)); eventCache.delete(Number(o.calendar_id));
+  return { ok: true, eventId: o.event_id, title: r?.event?.title ?? body.title };
+}
+
+/** 予定を消す */
+export async function deleteEvent({ calendar_id, event_id }) {
+  if (!calendar_id || !event_id) throw new Error('calendar_id と event_id が必要です（timetree_events の結果から）');
+  await write('DELETE', `/calendar/${calendar_id}/event/${event_id}`);
+  eventCache.delete(String(calendar_id)); eventCache.delete(Number(calendar_id));
+  return { ok: true, deleted: event_id };
 }
 
 // ── 日時の扱い ──
@@ -187,7 +299,9 @@ export async function getEvents({ from, days = 7, calendar, query } = {}) {
           location: ev.location || '',
           note: (ev.note || '').replace(/\s+/g, ' ').trim().slice(0, 200),
           repeat: (ev.recurrences || []).length > 0,
-          id: ev.uuid
+          id: ev.uuid,
+          calendarId: cal.id,
+          eventId: ev.id
         });
       }
     }
@@ -196,4 +310,4 @@ export async function getEvents({ from, days = 7, calendar, query } = {}) {
 }
 
 // テスト用
-export const _internal = { occurrences, tzOffset, fetchEvents, setSession: s => { session = s; } };
+export const _internal = { occurrences, tzOffset, fetchEvents, setSession: s => { session = s; }, toTimes };

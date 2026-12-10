@@ -1,7 +1,7 @@
 {
   "name": "timetree-mcp",
   "version": "1.0.0",
-  "description": "Claude Desktop から TimeTree の予定を読む自作MCPコネクター（読み取り専用・非公式）",
+  "description": "Claude Desktop から TimeTree の予定を読み書きする自作MCPコネクター（非公式）",
   "type": "module",
   "main": "index.mjs",
   "engines": { "node": ">=18" },
