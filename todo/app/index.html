@@ -374,6 +374,7 @@ function item(t) {
     '<div class="body"><div class="title">' + esc(t.title) + '</div>' +
     '<div class="meta">' + srcBadge(t) +
     (t.due ? '<span class="due ' + dueCls + '">📅 ' + dueLabel(t.due) + (dueCls === 'over' ? ' 期限切れ' : '') + '</span>' : '') +
+    (t.site ? '<span>📍 ' + esc(t.site) + '</span>' : '') +
     (t.priority === '高' ? '<span>🔥 至急</span>' : '') +
     (t.done && t.doneAt ? '<span>✔ ' + esc(t.doneAt.slice(5, 16).replace('-', '/')) + '</span>' : '') +
     '</div>' + (t.memo ? '<div class="memo">' + esc(t.memo) + '</div>' : '') + '</div></li>';

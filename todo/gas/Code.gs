@@ -16,7 +16,35 @@
 const SHEET_TODO = 'TODO';
 const SHEET_LINE = 'LINE_LOG';
 const HEADERS = ['id', 'title', 'memo', 'due', 'priority', 'source', 'ref',
-  'done', 'doneAt', 'createdAt', 'updatedAt'];
+  'done', 'doneAt', 'createdAt', 'updatedAt', 'site'];
+// シート1行目に出す見出し（site だけ日本語で「現場」。列の順番は HEADERS と同じ）
+const HEADER_LABELS = HEADERS.map(h => h === 'site' ? '現場' : h);
+const SHEET_SITES = '現場一覧';
+const SHEET_CHANGELOG = '変更記録';
+// 現場名の自動判定に使う最初の一覧（「現場一覧」シートに書き出され、以後はシート側で追加・修正できる）
+// 左が L列に入る現場名、右がタイトル・メモの中から探す言葉（どれか1つ入っていればその現場）
+const DEFAULT_SITES = [
+  ['瀬戸の店', '瀬戸市店舗,瀬戸の店'],
+  ['名駅南', '名駅南'],
+  ['豊田支社', '豊田支社'],
+  ['東桜会館', '東桜会館'],
+  ['千代田ビル', '千代田ビル'],
+  ['刈谷営業所', '刈谷営業所'],
+  ['吉田様邸', '吉田様邸,吉田邸'],
+  ['日伸商会本社ビル', '日伸商会本社'],
+  ['愛知時計電機', '愛知時計'],
+  ['三重中央医療センター', '三重中央'],
+  ['武豊火力', '武豊'],
+  ['新名古屋火力', '新名古屋火力'],
+  ['イオン春日井', 'イオン春日井'],
+  ['イオン東員', 'イオン東員'],
+  ['大府寮', '大府寮'],
+  ['ILファーマ愛知工場', 'ILファーマ'],
+  ['大矢様邸', '大矢さん自宅,大矢邸'],
+  ['塩谷邸', '塩谷'],
+  ['こものジム', 'こものジム'],
+  ['クリスタル広場', 'クリスタル広場']
+];
 const TZ = 'Asia/Tokyo';
 // ブラウザのタブに出るマーク（手帳）
 const FAVICON_URL = 'https://raw.githubusercontent.com/ak05080707/rakugaki-app/claude/practical-bohr-07lnjy/todo/assets/favicon-64.png';
@@ -29,9 +57,11 @@ function setup() {
   let sh = ss.getSheetByName(SHEET_TODO);
   if (!sh) sh = ss.insertSheet(SHEET_TODO);
   if (sh.getLastRow() === 0) {
-    sh.appendRow(HEADERS);
+    sh.appendRow(HEADER_LABELS);
     sh.setFrozenRows(1);
   }
+  sh.getRange('A:A').setNumberFormat('@'); // id は必ず文字列（0e… が数字に化けないように）
+  sitesSheet_();
   let log = ss.getSheetByName(SHEET_LINE);
   if (!log) {
     log = ss.insertSheet(SHEET_LINE);
@@ -131,12 +161,145 @@ function readAll_() {
     o.createdAt = fmtTime_(o.createdAt);
     o.updatedAt = fmtTime_(o.updatedAt);
     o.id = String(o.id);
+    o.site = String(o.site || '');
     return o;
   });
 }
 
 function toRow_(o) {
   return HEADERS.map(h => (o[h] === undefined || o[h] === null) ? '' : o[h]);
+}
+
+/** 1行書き込む。id（A列）と期限（D列）は書式なしテキストにしてから書く＝数字・日付に化けない */
+function writeRow_(sh, row, o) {
+  const range = sh.getRange(row, 1, 1, HEADERS.length);
+  range.offset(0, 0, 1, 1).setNumberFormat('@');
+  range.offset(0, 3, 1, 1).setNumberFormat('@');
+  range.setValues([toRow_(o)]);
+}
+
+/** 新しい id（8桁）。数字や「0e123456」のような指数表記に見えるもの・既存と同じものは作り直す */
+function newId_(existing) {
+  const used = {};
+  (existing || []).forEach(id => { used[String(id)] = true; });
+  for (;;) {
+    const id = Utilities.getUuid().replace(/-/g, '').slice(0, 8);
+    if (looksNumeric_(id) || used[id]) continue;
+    return id;
+  }
+}
+
+/** スプレッドシートが数字と見なしそうな id か（例：12345678、0e123456、1E99） */
+function looksNumeric_(id) {
+  return /^\s*[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?\s*$/i.test(String(id));
+}
+
+// ───────────────────────── 現場 ─────────────────────────
+
+/** 「現場一覧」シート（A=現場名, B=探す言葉 カンマ区切り）。無ければ DEFAULT_SITES で作る */
+function sitesSheet_() {
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(SHEET_SITES);
+  if (!sh) {
+    sh = ss.insertSheet(SHEET_SITES);
+    sh.getRange(1, 1, 1, 2).setValues([['現場名', '探す言葉（カンマ区切り・タイトルかメモにあればその現場）']]);
+    sh.getRange(2, 1, DEFAULT_SITES.length, 2).setValues(DEFAULT_SITES);
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+function siteRules_() {
+  const sh = sitesSheet_();
+  const n = sh.getLastRow() - 1;
+  if (n <= 0) return [];
+  return sh.getRange(2, 1, n, 2).getValues()
+    .map(r => {
+      const name = String(r[0] || '').trim();
+      const words = String(r[1] || '').split(/[,、，]/).map(w => w.trim()).filter(Boolean);
+      return { name: name, words: words.length ? words : [name] };
+    })
+    .filter(r => r.name);
+}
+
+/** タイトル → メモ の順に、一覧の言葉が入っていればその現場名。無ければ空 */
+function detectSite_(title, memo, rules) {
+  rules = rules || siteRules_();
+  const texts = [String(title || ''), String(memo || '')].map(s => s.replace(/[\s　]/g, ''));
+  for (const text of texts) {
+    if (!text) continue;
+    for (const r of rules) {
+      if (r.words.some(w => text.indexOf(w.replace(/[\s　]/g, '')) >= 0)) return r.name;
+    }
+  }
+  return '';
+}
+
+function changelog_(rows) {
+  if (!rows.length) return;
+  const ss = SpreadsheetApp.getActive();
+  let sh = ss.getSheetByName(SHEET_CHANGELOG);
+  if (!sh) {
+    sh = ss.insertSheet(SHEET_CHANGELOG);
+    sh.appendRow(['日時', '内容', '行', '前', '後']);
+    sh.setFrozenRows(1);
+  }
+  const now = nowStr_();
+  sh.getRange(sh.getLastRow() + 1, 1, rows.length, 5).setNumberFormat('@')
+    .setValues(rows.map(r => [now].concat(r)));
+}
+
+/**
+ * 【1回だけ手動実行】id の直し＋「現場」列（L列）の追加・埋め込み。何回実行しても大丈夫。
+ *  ① A列を書式なしテキストにする
+ *  ② 数字に化けた id（0.00E+00 など）・空・重複の id を新しい id に付け直す
+ *  ③ L1 に「現場」見出しを入れ、空の行に現場名を自動で入れる（入っている行はそのまま）
+ *  変えた内容は「変更記録」シートとログに残す
+ */
+function fixIdsAndSites() {
+  return withLock_(() => {
+    const sh = sheet_();
+    const log = [];
+    if (sh.getMaxColumns() < HEADERS.length) sh.insertColumnsAfter(sh.getMaxColumns(), HEADERS.length - sh.getMaxColumns());
+    const head = sh.getRange(1, HEADERS.length);
+    if (String(head.getValue()) !== '現場') {
+      head.setValue('現場');
+      log.push(['L1 に「現場」見出しを追加', '1', '', '現場']);
+    }
+    sh.getRange('A:A').setNumberFormat('@');
+    const n = sh.getLastRow() - 1;
+    if (n > 0) {
+      const ids = sh.getRange(2, 1, n, 1).getDisplayValues().map(r => r[0]);
+      const raw = sh.getRange(2, 1, n, 1).getValues().map(r => r[0]);
+      const seen = {};
+      const all = ids.slice();
+      const newIds = ids.map((id, i) => {
+        const bad = typeof raw[i] === 'number' || !id || looksNumeric_(id) || seen[id];
+        seen[id] = true;
+        if (!bad) return [id];
+        const nid = newId_(all);
+        all.push(nid);
+        log.push(['id を付け直し', String(i + 2), id, nid]);
+        return [nid];
+      });
+      sh.getRange(2, 1, n, 1).setValues(newIds);
+
+      const rules = siteRules_();
+      const vals = sh.getRange(2, 1, n, HEADERS.length).getValues();
+      const sites = vals.map((r, i) => {
+        const cur = String(r[11] || '').trim();
+        if (cur) return [cur];
+        const s = detectSite_(r[1], r[2], rules);
+        if (s) log.push(['現場を入力', String(i + 2), '', s + '　← ' + String(r[1]).slice(0, 30)]);
+        return [s];
+      });
+      sh.getRange(2, HEADERS.length, n, 1).setValues(sites);
+    }
+    changelog_(log);
+    log.forEach(l => Logger.log(l.join(' | ')));
+    Logger.log('完了：' + log.length + ' 件変更（「変更記録」シートにも残しました）');
+    return log.length;
+  });
 }
 
 function clean_(o) { const c = Object.assign({}, o); delete c._row; return c; }
@@ -159,19 +322,19 @@ function addTodo_(p) {
       if (dup) return Object.assign(clean_(dup), { duplicate: true });
     }
     const now = nowStr_();
+    const all = readAll_();
     const o = {
-      id: Utilities.getUuid().slice(0, 8),
+      id: newId_(all.map(t => t.id)),
       title: title,
       memo: p.memo || '',
       due: normDue_(p.due),
       priority: ['高', '中', '低'].indexOf(p.priority) >= 0 ? p.priority : '中',
       source: p.source || 'API',
       ref: p.ref || '',
-      done: false, doneAt: '', createdAt: now, updatedAt: now
+      done: false, doneAt: '', createdAt: now, updatedAt: now,
+      site: String(p.site || '').trim() || detectSite_(title, p.memo)
     };
-    const sh = sheet_();
-    sh.appendRow(toRow_(o));
-    sh.getRange(sh.getLastRow(), 4).setNumberFormat('@').setValue(o.due); // 日付の自動変換を防ぐ
+    writeRow_(sheet_(), sheet_().getLastRow() + 1, o);
     return o;
   });
 }
@@ -180,7 +343,10 @@ function updateTodo_(id, fields) {
   return withLock_(() => {
     const t = readAll_().find(x => x.id === String(id));
     if (!t) throw new Error('見つかりません: ' + id);
-    ['title', 'memo', 'priority'].forEach(k => { if (fields[k] !== undefined) t[k] = fields[k]; });
+    ['title', 'memo', 'priority', 'site'].forEach(k => { if (fields[k] !== undefined) t[k] = fields[k]; });
+    if (fields.site === undefined && !t.site && (fields.title !== undefined || fields.memo !== undefined)) {
+      t.site = detectSite_(t.title, t.memo);
+    }
     if (fields.due !== undefined) t.due = normDue_(fields.due);
     if (fields.done !== undefined) {
       const d = fields.done === true || fields.done === 'true';
@@ -188,9 +354,7 @@ function updateTodo_(id, fields) {
       t.done = d;
     }
     t.updatedAt = nowStr_();
-    const range = sheet_().getRange(t._row, 1, 1, HEADERS.length);
-    range.offset(0, 3, 1, 1).setNumberFormat('@');
-    range.setValues([toRow_(t)]);
+    writeRow_(sheet_(), t._row, t);
     return clean_(t);
   });
 }
@@ -228,9 +392,7 @@ function setDoneMany_(ids, done) {
       t.done = !!done;
       t.doneAt = done ? now : '';
       t.updatedAt = now;
-      const range = sh.getRange(t._row, 1, 1, HEADERS.length);
-      range.offset(0, 3, 1, 1).setNumberFormat('@');
-      range.setValues([toRow_(t)]);
+      writeRow_(sh, t._row, t);
       changed.push(clean_(t));
     });
     return changed;

@@ -79,7 +79,8 @@ const todoItem = {
   memo: z.string().optional().describe('補足メモ（相手先・メール件名など）'),
   priority: z.enum(['高', '中', '低']).optional().describe('優先度（至急なら 高）'),
   source: z.enum(SOURCES).optional().describe('どこから来たタスクか'),
-  ref: z.string().optional().describe('元データのID（Outlook の entryId、Plaud のファイルIDなど）。同じ ref は二重登録されない')
+  ref: z.string().optional().describe('元データのID（Outlook の entryId、Plaud のファイルIDなど）。同じ ref は二重登録されない'),
+  site: z.string().optional().describe('現場名（例：名駅南、豊田支社、瀬戸の店）。省略するとタイトル・メモから自動で入る')
 };
 
 export function createServer() {
@@ -112,13 +113,14 @@ export function createServer() {
 
   server.registerTool('todo_update', {
     title: 'TODO編集',
-    description: 'TODOのタイトル・期限・メモ・優先度を変更する。',
+    description: 'TODOのタイトル・期限・メモ・優先度・現場を変更する。',
     inputSchema: {
       id: z.string(),
       title: z.string().optional(),
       due: z.string().optional().describe('YYYY-MM-DD。空文字で期限なし'),
       memo: z.string().optional(),
-      priority: z.enum(['高', '中', '低']).optional()
+      priority: z.enum(['高', '中', '低']).optional(),
+      site: z.string().optional().describe('現場名。空文字で消す')
     }
   }, safe(({ id, ...fields }) => gas('update', { id, fields })));
 
